@@ -439,7 +439,7 @@ ${list}
         const hash = createHash('sha1').update(c.buf).digest('hex');
         let id = saved.get(hash);
         if (!id) {
-          id = (await saveAsset(db, projectId, userId, `Logo-${fileSlug(company)}.${EXT[c.mime] ?? 'png'}`, c.mime, c.buf, 'embed')).id;
+          id = (await saveAsset(db, projectId, userId, `Logo-${fileSlug(company)}.${EXT[c.mime] ?? 'png'}`, c.mime, c.buf, 'embed', 'logo')).id;
           saved.set(hash, id);
         }
         return {

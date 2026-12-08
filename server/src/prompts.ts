@@ -15,6 +15,8 @@ export interface AssetRef {
   slides?: { page: number; dataUrl?: string }[];
   /** Id the read-only file tools know this file by (F1, F2, …); set when tools are available. */
   fileId?: string;
+  /** Uploads: 1, 2, 3… in upload order (F1, F2, … to the user and the model). */
+  uploadNo?: number;
   fileType?: string;
   /** Drawn by make_chart; `text` is the spec it was drawn from. */
   chart?: boolean;
@@ -64,17 +66,18 @@ function assetsBlock(assets: AssetRef[], plan?: ImagePlan, styleOnly = false): s
   if (!assets.length) return '（无）';
   let inlineLeft = INLINE_TOTAL;
   return assets
-    .map((a, i) => {
+    .map((a) => {
       const attached = plan?.images.has(a.id);
       const idTag = a.fileId ? `［file_id=${a.fileId}］` : '';
+      const no = a.uploadNo ? `F${a.uploadNo}.` : '-';
       if (a.chart) {
-        return `${i + 1}. 图表「${a.filename}」（make_chart 生成），可在页面中通过 <img src="${a.url}"> 使用；绘制参数：${(a.text ?? '').slice(0, 1500)}`;
+        return `${no} 图表「${a.filename}」（make_chart 生成），可在页面中通过 <img src="${a.url}"> 使用；绘制参数：${(a.text ?? '').slice(0, 1500)}`;
       }
       if (a.kind === 'image') {
         if (a.role === 'reference') {
-          return `${i + 1}. 参考图「${a.filename}」${idTag}：仅供参考（借鉴其版式、风格、配色或内容），不要把它嵌入页面${attached ? '（附图见后）' : ''}`;
+          return `${no} 参考图「${a.filename}」${idTag}：仅供参考（借鉴其版式、风格、配色或内容），不要把它嵌入页面${attached ? '（附图见后）' : ''}`;
         }
-        return `${i + 1}. 图片「${a.filename}」${idTag}，可在页面中通过 <img src="${a.url}"> 使用${attached ? '（附图见后）' : ''}`;
+        return `${no} 图片「${a.filename}」${idTag}，可在页面中通过 <img src="${a.url}"> 使用${attached ? '（附图见后）' : ''}`;
       }
       const text = (a.text ?? '').trim();
       const shown = plan?.slides.get(a.id) ?? 0;
@@ -84,7 +87,7 @@ function assetsBlock(assets: AssetRef[], plan?: ImagePlan, styleOnly = false): s
           }。这些页面图片仅供参考（借鉴其版式、风格与内容结构），不要嵌入页面。\n`
         : '';
       if (styleOnly) {
-        return `${i + 1}. 参考文件「${a.filename}」${idTag}：仅作为风格参考。${pages || '\n'}文字内容已省略：模板只学习它的视觉风格与版式结构，不使用其中的项目名称、数据和文案。`;
+        return `${no} 参考文件「${a.filename}」${idTag}：仅作为风格参考。${pages || '\n'}文字内容已省略：模板只学习它的视觉风格与版式结构，不使用其中的项目名称、数据和文案。`;
       }
       let body: string;
       if (!text) body = '（无法提取文字）';
@@ -94,7 +97,7 @@ function assetsBlock(assets: AssetRef[], plan?: ImagePlan, styleOnly = false): s
       } else {
         body = `${text.slice(0, PREVIEW_CHARS)}\n……（全文共 ${text.length} 字符，这里只显示开头；请用 read_text / search_files${a.fileType === 'html' ? ' / read_raw' : ''} 等工具按需读取）`;
       }
-      return `${i + 1}. 文件「${a.filename}」${idTag}${pages ? '，' : ''}${pages}文字内容如下：\n<<<\n${body}\n>>>`;
+      return `${no} 文件「${a.filename}」${idTag}${pages ? '，' : ''}${pages}文字内容如下：\n<<<\n${body}\n>>>`;
     })
     .join('\n\n');
 }
@@ -102,13 +105,18 @@ function assetsBlock(assets: AssetRef[], plan?: ImagePlan, styleOnly = false): s
 const TOOLS_NOTE = (final: string) => `
 
 【只读文件工具】你可以调用工具读取上面列出的参考文件（全部只读，无法修改）：list_files 列出文件；read_text 分段或按页读取文字；read_raw 读取 HTML 等文本文件源码；search_files 搜索关键词；view_page 查看某一页的图片；list_archive / read_archive_entry 查看原始 PPTX/DOCX 内部（幻灯片 XML、演讲者备注、主题配色与字体、媒体图片）。
+- 文件编号 F1、F2… 是上传顺序：用户说「文件 2」「第 2 个文件」「附件 2」「#2」「F2」都指 F2；用户也可能直接写文件名。调用工具时 file_id 可以写编号，也可以写文件名。
 - 文件较大时请先搜索或按页读取关键内容，不要逐段读完整个文件；每次可并行调用多个工具。
 - 信息足够后直接输出最终结果，${final}`;
+
+const FILE_NO_NOTE = '\n\n（文件编号 F1、F2… 是上传顺序：用户说「文件 2」「第 2 个文件」「附件 2」「#2」时指 F2，也可能直接写文件名。）';
 
 const toolsNote = (assets: AssetRef[], final = '最终回答仍然只包含一个 ```html 代码块。', styleOnly = false) =>
   assets.some((a) => a.fileId)
     ? `${TOOLS_NOTE(final)}${styleOnly ? '\n- 制作模板时只用 view_page 等查看参考页面的样式与版式（必要时读取主题配色与字体）；不要读取或照抄参考资料中的文字内容。' : ''}`
-    : '';
+    : assets.some((a) => a.uploadNo)
+      ? FILE_NO_NOTE
+      : '';
 
 /** What makes a template a template: placeholder content and a full set of general components. */
 const TEMPLATE_RULES = (pageCount: number, refs: boolean) => `【模板只是模板，不是示例：所有内容都用占位符】
@@ -420,6 +428,8 @@ export interface EditRequest {
   screenshot?: string;
   /** Files attached to this particular edit request (with image data). */
   attachments?: AssetRef[];
+  /** Uploads the request names by number or file name (with image data). */
+  mentioned?: AssetRef[];
   /** The model can ask the user (ask_user / extend_scope). */
   ask?: boolean;
   /** The request already asks for every similar occurrence ("全部", "统一"…). */
@@ -438,11 +448,19 @@ export function buildEditPrompt(
   const tools = mode === 'tools';
   const what = kind === 'template' ? '路演模板' : '路演材料';
   const parts: ContentPart[] = [];
-  const attachments = req.attachments ?? [];
+  const attached = req.attachments ?? [];
+  const mentioned = (req.mentioned ?? []).filter((m) => !attached.some((a) => a.id === m.id));
+  const attachments = [...attached, ...mentioned];
   const plan = planImages(attachments, EDIT_BUDGET);
-  const attachBlock = attachments.length
-    ? `\n\n【本次修改附带的参考文件】（用户随这次修改上传，请结合修改要求使用：可嵌入的图片可以用 <img> 放进页面；参考图和 PPT/PDF 页面截图用于借鉴风格、版式或内容，不要直接嵌入）\n${assetsBlock(attachments, plan)}`
-    : '';
+  const attachBlock = `${
+    attached.length
+      ? `\n\n【本次修改附带的参考文件】（用户随这次修改上传，请结合修改要求使用：可嵌入的图片可以用 <img> 放进页面；参考图和 PPT/PDF 页面截图用于借鉴风格、版式或内容，不要直接嵌入）\n${assetsBlock(attached, plan)}`
+      : ''
+  }${
+    mentioned.length
+      ? `\n\n【修改要求中提到的文件】（用户在修改要求中按编号或文件名提到了这些已上传的文件，请结合修改要求使用：可嵌入的图片可以用 <img> 放进页面；参考图和 PPT/PDF 页面截图用于借鉴风格、版式或内容，不要直接嵌入）\n${assetsBlock(mentioned, plan)}`
+      : ''
+  }`;
   let text: string;
   if (req.scope === 'global') {
     text = `下面是当前的${what}（共 ${doc.pages.length} 页）。用户要求对【整份材料】进行调整。
