@@ -754,6 +754,74 @@ test('attach an HTML deck as a page-by-page reference', async () => {
   await expect(page.locator('.asset-list li:has-text("old-site.html")')).toContainText('3 页图片');
 });
 
+test('link other roadshows as read-only references when creating a deck and with an edit; uploads show their file numbers', async () => {
+  const sourceId = deckUrl.split('/p/')[1];
+  const sourceBefore = (await (await page.request.get(`/api/projects/${sourceId}`)).json()).project.versionNo;
+  await page.goto('/decks');
+  await page.click('[data-testid=create-btn]');
+  await page.locator('[data-testid=template-option]').first().click();
+  await page.click('[data-testid=next-step]');
+  await page.fill('input[name=name]', 'E2E 引用路演');
+  await page.fill('textarea[name=content]', '沿用 R1 的市场数据，并把文件 2 放到封面 USE_LINKS');
+  await page.locator('[data-testid=file-input]').setInputFiles([
+    { name: 'brief.txt', mimeType: 'text/plain', buffer: Buffer.from('新一年的目标') },
+    { name: 'cover.png', mimeType: 'image/png', buffer: PNG_1x1 },
+  ]);
+  const files = page.locator('[data-testid=ref-file-list]');
+  await expect(files.locator('li').nth(0)).toContainText('文件 1');
+  await expect(files.locator('li').nth(1)).toContainText('文件 2');
+
+  await page.click('[data-testid=add-link]');
+  await expect(page.locator('.modal-head').last()).toContainText('关联其他路演');
+  await page.fill('[data-testid=link-search]', 'E2E 路演');
+  await expect(page.locator('[data-testid=link-option]')).toHaveCount(1);
+  await page.locator('[data-testid=link-option]').click();
+  await page.click('[data-testid=link-confirm]');
+  const chips = page.locator('[data-testid=link-chips]');
+  await expect(chips).toContainText('R1');
+  await expect(chips).toContainText('E2E 路演');
+  await expect(chips).toContainText('路演材料 · 3 页');
+  // Esc in the picker closes only the picker.
+  await page.click('[data-testid=add-link]');
+  await expect(page.locator('[data-testid=link-option]:has-text("E2E 路演")')).toContainText('已关联');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('[data-testid=link-search]')).toHaveCount(0);
+  await expect(page.locator('[data-testid=submit-create]')).toBeVisible();
+
+  await page.click('[data-testid=submit-create]');
+  await expect(page.locator('[data-testid=page-thumb]')).toHaveCount(3, { timeout: 30_000 });
+  await expect(page.locator('[data-testid=composer-links]')).toContainText('R1');
+  await page.click('[data-testid=tab-assets]');
+  await expect(page.locator('[data-testid=links-section]')).toContainText('R1');
+  await expect(page.locator('[data-testid=links-section]')).toContainText('E2E 路演');
+  await expect(page.locator('.asset-list li:has-text("brief.txt")')).toContainText('文件 1');
+  await expect(page.locator('.asset-list li:has-text("cover.png")')).toContainText('文件 2');
+
+  // An edit links a template too; the next attachment is shown as 文件 3.
+  await page.click('[data-testid=link-btn]');
+  await page.locator('[data-testid=link-option]:has-text("E2E 模板")').first().click();
+  await page.click('[data-testid=link-confirm]');
+  await expect(page.locator('[data-testid=composer-new-links]')).toContainText('E2E 模板');
+  await page.locator('[data-testid=attach-input]').setInputFiles({ name: 'extra.png', mimeType: 'image/png', buffer: PNG_1x1 });
+  await expect(page.locator('.composer [data-testid=ref-file-list]')).toContainText('文件 3');
+  await page.click('[data-testid=scope-seg] button:has-text("整份材料")');
+  await page.fill('[data-testid=prompt-input]', '按 R2 的版式重排，并参考文件 1');
+  await page.click('[data-testid=send-btn]');
+  await expect(page.locator('[data-testid=composer-new-links]')).toHaveCount(0);
+  await expect(page.locator('.tabs button:has-text("修改历史")')).toContainText('2', { timeout: 30_000 });
+  await expect(page.locator('[data-testid=composer-links]')).toContainText('R2');
+  await expect(page.locator('[data-testid=links-section]')).toContainText('R2');
+  await expect(page.locator('.asset-list li:has-text("extra.png")')).toContainText('文件 3');
+
+  page.once('dialog', (d) => d.accept());
+  await page.locator('[data-testid=links-section] .link-chip:has-text("R2") button').click();
+  await expect(page.locator('[data-testid=links-section] .link-chip')).toHaveCount(1);
+  await expect(page.locator('[data-testid=links-section]')).not.toContainText('R2');
+
+  // The linked deck itself was only read.
+  expect((await (await page.request.get(`/api/projects/${sourceId}`)).json()).project.versionNo).toBe(sourceBefore);
+});
+
 test('the AI asks a question during generation; answering on the card resumes it', async () => {
   await page.goto('/templates');
   await page.click('[data-testid=create-btn]');
