@@ -127,7 +127,7 @@ const insertAsset = (db: DB, row: AssetRow) =>
     .run(row);
 
 const nextUploadNo = (db: DB, projectId: string) =>
-  (db.prepare('SELECT COALESCE(MAX(upload_no), 0) + 1 AS n FROM assets WHERE project_id = ?').get(projectId) as { n: number }).n;
+  (db.prepare('UPDATE projects SET upload_seq = upload_seq + 1 WHERE id = ? RETURNING upload_seq AS n').get(projectId) as { n: number } | undefined)?.n ?? null;
 
 /** The file id users and the model know an upload by: F1, F2, … */
 export const uploadId = (a: Pick<AssetRow, 'upload_no'>) => (a.upload_no ? `F${a.upload_no}` : undefined);
