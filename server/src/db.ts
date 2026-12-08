@@ -212,6 +212,10 @@ export const MIGRATIONS: string[] = [
       AND (a.created_at < assets.created_at OR (a.created_at = assets.created_at AND a.rowid <= assets.rowid))
   ) WHERE project_id IS NOT NULL AND parent_id IS NULL AND origin = 'upload';
   CREATE INDEX idx_assets_upload ON assets(project_id, upload_no);
+  -- The last upload and link numbers handed out, so deleting the newest one does not free its number.
+  ALTER TABLE projects ADD COLUMN upload_seq INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE projects ADD COLUMN link_seq INTEGER NOT NULL DEFAULT 0;
+  UPDATE projects SET upload_seq = COALESCE((SELECT MAX(upload_no) FROM assets WHERE project_id = projects.id), 0);
   CREATE TABLE project_links (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     linked_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

@@ -89,9 +89,9 @@ export function addLinks(db: DB, projectId: string, userId: number | null, ids: 
     const have = new Set((db.prepare('SELECT linked_id FROM project_links WHERE project_id = ?').all(projectId) as { linked_id: string }[]).map((r) => r.linked_id));
     const fresh = targets.filter((p) => !have.has(p.id));
     if (have.size + fresh.length > MAX_LINKS) throw new LinkError(`最多关联 ${MAX_LINKS} 个路演`);
-    const { n } = db.prepare('SELECT COALESCE(MAX(link_no), 0) AS n FROM project_links WHERE project_id = ?').get(projectId) as { n: number };
+    const next = db.prepare('UPDATE projects SET link_seq = link_seq + 1 WHERE id = ? RETURNING link_seq AS n');
     const insert = db.prepare('INSERT INTO project_links (project_id, linked_id, link_no, created_by, created_at) VALUES (?, ?, ?, ?, ?)');
-    fresh.forEach((p, i) => insert.run(projectId, p.id, n + i + 1, userId, Date.now()));
+    for (const p of fresh) insert.run(projectId, p.id, (next.get(projectId) as { n: number }).n, userId, Date.now());
   })();
   return projectLinks(db, projectId);
 }
