@@ -235,6 +235,30 @@ export interface Asset {
   slideCount: number;
   slideUrls: string[];
   createdAt: number;
+  /** upload: added by a user; chart / logo: made by the AI; copy: an image taken from a linked roadshow. */
+  origin?: 'upload' | 'chart' | 'logo' | 'copy';
+  /** Uploads: 1, 2, 3… in upload order, how users and the AI refer to them (文件 1 / F1). */
+  uploadNo?: number | null;
+  fileId?: string | null;
+}
+
+/** A roadshow a deck links to: the AI may read all of it, but never changes it. */
+export interface LinkedRoadshow {
+  id: string;
+  no: number;
+  /** R1, R2… in the order linked. */
+  ref: string;
+  type: ProjectType;
+  name: string;
+  status: Project['status'];
+  versionNo: number;
+  pageCount: number;
+  width: number;
+  height: number;
+  firstPageId: string | null;
+  archived: boolean;
+  linkedBy: string | null;
+  linkedAt: number;
 }
 
 export interface SelectedElement {

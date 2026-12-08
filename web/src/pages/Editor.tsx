@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, download } from '../api';
 import { useAuth } from '../auth';
-import type { Asset, DeckDoc, Job, Project, SelectedElement, Version } from '../types';
+import type { Asset, DeckDoc, Job, LinkedRoadshow, Project, SelectedElement, Version } from '../types';
 import { reviewText } from '../types';
 import { SlideFrame } from '../components/SlideFrame';
 import { useToast } from '../components/Toast';
@@ -13,6 +13,7 @@ import { QuestionCard } from '../components/QuestionCard';
 import { ShareDialog } from '../components/ShareDialog';
 import { SlideShow } from '../components/SlideShow';
 import { addFiles, RefFileList, SLIDES_ACCEPT, uploadRefFiles, type RefFile } from '../components/RefFiles';
+import { LinkChips, LinkPicker } from '../components/LinkPicker';
 import { duration, elapsed, num, speed, TYPE_LABELS } from '../lib/format';
 
 function progressText(j: Job): string {
@@ -34,6 +35,9 @@ interface ProjectResponse {
   project: Project;
   template: { id: string; name: string } | null;
   assets: Asset[];
+  links: LinkedRoadshow[];
+  /** The upload number (文件 N) the next uploaded file gets. */
+  nextUploadNo: number;
 }
 
 type ScopeMode = 'global' | 'page';
@@ -52,6 +56,9 @@ export function EditorPage() {
   const [scopeMode, setScopeMode] = useState<ScopeMode>('global');
   const [prompt, setPrompt] = useState('');
   const [attachments, setAttachments] = useState<RefFile[]>([]);
+  /** Roadshows to link with the next request. */
+  const [newLinks, setNewLinks] = useState<Project[]>([]);
+  const [pickingLinks, setPickingLinks] = useState(false);
   const [sending, setSending] = useState(false);
   const [tab, setTab] = useState<'history' | 'files' | 'assets'>('history');
   const [preview, setPreview] = useState<{ version: Version; doc: DeckDoc } | null>(null);
@@ -99,7 +106,7 @@ export function EditorPage() {
         setData(r);
         loadHistory();
       } else {
-        setData((d) => (d ? { ...d, assets: r.assets, project: { ...d.project, status: r.project.status, error: r.project.error, name: r.project.name, share: r.project.share } } : r));
+        setData((d) => (d ? { ...d, assets: r.assets, links: r.links, nextUploadNo: r.nextUploadNo, project: { ...d.project, status: r.project.status, error: r.project.error, name: r.project.name, share: r.project.share } } : r));
       }
     } catch (e) {
       toast((e as Error).message, 'error');
@@ -287,9 +294,11 @@ export function EditorPage() {
         pageId: effectiveScope === 'global' ? undefined : currentPage?.id,
         elementIds: effectiveScope === 'element' ? selection.map((s) => s.eid) : [],
         attachmentIds,
+        linkIds: newLinks.map((p) => p.id),
       });
-      if (attachmentIds.length) {
+      if (attachmentIds.length || newLinks.length) {
         setAttachments([]);
+        setNewLinks([]);
         loadProject();
       }
       myJobs.current.add(r.job.id);
@@ -696,7 +705,18 @@ export function EditorPage() {
                   )}
                 </div>
                 )}
-                <RefFileList files={attachments} onChange={setAttachments} />
+                {project.type === 'deck' && ((data?.links.length ?? 0) > 0 || newLinks.length > 0) && (
+                  <div className="composer-links" data-testid="composer-links">
+                    <span className="muted small">关联路演（只读，可用 R1 等指代）：</span>
+                    <LinkChips links={data?.links ?? []} />
+                    <LinkChips
+                      links={newLinks.map((p) => ({ id: p.id, name: p.name, type: p.type, pageCount: p.pageCount }))}
+                      onRemove={(lid) => setNewLinks((l) => l.filter((p) => p.id !== lid))}
+                      testId="composer-new-links"
+                    />
+                  </div>
+                )}
+                <RefFileList files={attachments} onChange={setAttachments} startNo={data?.nextUploadNo} />
                 <div className="composer-row">
                   <label className="attach-btn" title="附加参考图片 / PPT / PDF / HTML：图片可嵌入页面或仅作参考，PPT/PDF/HTML 逐页转成图片交给 AI，并可只读查阅原文件">
                     <input
@@ -711,6 +731,17 @@ export function EditorPage() {
                     />
                     📎
                   </label>
+                  {project.type === 'deck' && (
+                    <button
+                      type="button"
+                      className="attach-btn"
+                      title="关联其他路演材料或模板：AI 可以只读查阅并引用其中的数据、图表、图片和版式"
+                      onClick={() => setPickingLinks(true)}
+                      data-testid="link-btn"
+                    >
+                      🔗
+                    </button>
+                  )}
                   <textarea
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
@@ -744,7 +775,9 @@ export function EditorPage() {
                 {failedJobs.some((j) => !j.retriedBy) && <span className="err-text small"> · {failedJobs.filter((j) => !j.retriedBy).length} 失败</span>}
               </button>
               <button className={tab === 'files' ? 'on' : ''} onClick={() => setTab('files')} data-testid="tab-files">文件</button>
-              <button className={tab === 'assets' ? 'on' : ''} onClick={() => setTab('assets')}>素材 <span className="muted">{data?.assets.length ?? 0}</span></button>
+              <button className={tab === 'assets' ? 'on' : ''} onClick={() => setTab('assets')} data-testid="tab-assets">
+                素材 <span className="muted">{(data?.assets.length ?? 0) + (data?.links.length ?? 0)}</span>
+              </button>
             </div>
             {tab === 'files' ? (
               <FilesPanel
@@ -768,10 +801,21 @@ export function EditorPage() {
                 onLocate={locateElement}
               />
             ) : (
-              <AssetsPanel projectId={project.id} assets={data?.assets ?? []} onChange={loadProject} />
+              <AssetsPanel projectId={project.id} projectType={project.type} assets={data?.assets ?? []} links={data?.links ?? []} onChange={loadProject} />
             )}
           </aside>
         </div>
+      )}
+      {pickingLinks && (
+        <LinkPicker
+          excludeId={project.id}
+          linked={[...(data?.links ?? []).map((l) => l.id), ...newLinks.map((p) => p.id)]}
+          onClose={() => setPickingLinks(false)}
+          onPick={(picked) => {
+            setNewLinks((l) => [...l, ...picked]);
+            setPickingLinks(false);
+          }}
+        />
       )}
     </div>
   );
