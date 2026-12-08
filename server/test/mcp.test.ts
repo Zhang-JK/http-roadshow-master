@@ -794,6 +794,60 @@ describe('mcp tools through the SDK client', () => {
     expect((await req('GET', `/api/projects/${aliceDeck}`, admin)).status).toBe(200);
   });
 
+  it('decks link their own decks and ready templates as read-only references, with files numbered by upload order', async () => {
+    const bad = async (name: string, args: Record<string, unknown>) => {
+      const r = await call(name, args);
+      expect(r.isError).toBe(true);
+      return textOf(r);
+    };
+    const create = { templateId, name: '关联源', content: '源材料 LINK-NEEDLE' };
+    expect(await bad('create_roadshow_slides', { ...create, linkedProjectIds: [aliceDeck] })).toMatch(/No deck .* created through MCP/);
+    expect(await bad('create_roadshow_slides', { ...create, linkedProjectIds: 'x' })).toMatch(/must be an array/);
+    expect(await bad('create_roadshow_slides', { ...create, linkedProjectIds: ['nope'] })).toMatch(/关联的路演不存在/);
+
+    const src = (
+      await call('create_roadshow_slides', {
+        ...create,
+        files: [
+          { filename: 'a.md', text: '# A' },
+          { filename: 'b.png', data: PNG_1x1 },
+        ],
+      })
+    ).structuredContent;
+    expect(src.files.map((f: any) => [f.fileId, f.filename])).toEqual([
+      ['F1', 'a.md'],
+      ['F2', 'b.png'],
+    ]);
+    await untilSettled(src.projectId);
+
+    const made = await call('create_roadshow_slides', { ...create, name: '引用者', content: '引用 R1 的数据 USE_LINKS', linkedProjectIds: [src.projectId, templateId] });
+    expect(made.isError).toBeFalsy();
+    expect(made.structuredContent.linkedRoadshows).toEqual([
+      { ref: 'R1', projectId: src.projectId, type: 'deck', name: '关联源' },
+      { ref: 'R2', projectId: templateId, type: 'template', name: '测试报告模板' },
+    ]);
+    const id = made.structuredContent.projectId;
+    expect((await untilSettled(id)).status).toBe('ready');
+    const plan = [...mock.calls].reverse().find((c) => c.text.includes('引用者') && c.text.includes('【关联的路演（只读）】'))!;
+    expect(plan.text).toContain('R1-F1「a.md」');
+    expect(plan.body.tools.map((t: any) => t.function.name)).toContain('read_linked_file');
+
+    expect(await bad('update_roadshow_slides', { projectId: id, name: '引用者', linkedProjectIds: [aliceDeck] })).toMatch(/linkedProjectIds go with instructions/);
+    expect(await bad('update_roadshow_slides', { projectId: id, instructions: '引用', linkedProjectIds: [aliceDeck] })).toMatch(/No deck .* created through MCP/);
+    expect(await bad('update_roadshow_slides', { projectId: id, instructions: '引用', linkedProjectIds: [id] })).toMatch(/不能关联路演自身/);
+    const other = (await call('create_roadshow_slides', { ...create, name: '另一份' })).structuredContent;
+    await untilSettled(other.projectId);
+    const upd = await call('update_roadshow_slides', { projectId: id, instructions: '再参考另一份', linkedProjectIds: [other.projectId] });
+    expect(upd.isError).toBeFalsy();
+    expect(upd.structuredContent.linkedRoadshows.map((l: any) => l.ref)).toEqual(['R1', 'R2', 'R3']);
+    await untilSettled(id);
+    const d = (await call('get_roadshow_slides', { projectId: id })).structuredContent;
+    expect(d.linkedRoadshows.map((l: any) => l.name)).toEqual(['关联源', '测试报告模板', '另一份']);
+    // The linked decks are untouched.
+    expect((await call('get_roadshow_slides', { projectId: src.projectId })).structuredContent.version).toBe(1);
+    for (const p of [id, src.projectId, other.projectId]) expect((await call('delete_roadshow_slides', { projectId: p })).isError).toBeFalsy();
+  });
+
   it('switching MCP off or replacing the token locks clients out', async () => {
     await req('PATCH', `/api/users/${mcpId}`, admin, { mcpEnabled: false });
     await expect(client.listTools()).rejects.toThrow(/403|允许 MCP 请求/);

@@ -85,7 +85,7 @@ export const MOCK_CHART = {
 
 /** Page 2 extras that the delivery check must catch: BAD_PAGE_JS (a script and an onclick handler). */
 const pageExtra = (text: string) =>
-  `${text.includes('DRAW_CHART') ? lastChart(text) ?? '' : ''}${text.includes('MIXED_TEXT') ? MIXED : ''}${text.includes('BAD_IMG') ? '<img src="/api/assets/no-such-image" alt="缺失">' : ''}${text.includes('BAD_PAGE_JS') ? '<script>alert(1)</script><button onclick="go()">下一步</button>' : ''}${text.includes('COPY_REF') ? `<p class="body">${LEAKED}</p>` : ''}`;
+  `${text.includes('USE_LINK_IMAGE') && linkedImage(text) ? `<img class="linked-img" src="${linkedImage(text)}" alt="关联图片">` : ''}${text.includes('DRAW_CHART') ? lastChart(text) ?? '' : ''}${text.includes('MIXED_TEXT') ? MIXED : ''}${text.includes('BAD_IMG') ? '<img src="/api/assets/no-such-image" alt="缺失">' : ''}${text.includes('BAD_PAGE_JS') ? '<script>alert(1)</script><button onclick="go()">下一步</button>' : ''}${text.includes('COPY_REF') ? `<p class="body">${LEAKED}</p>` : ''}`;
 
 const README_DOC = (title: string, n: number, notes: string) => `# ${title}
 
@@ -153,6 +153,39 @@ function mockToolRound(toolMsgs: { content: string }[]): { name: string; args: R
   }
   return null;
 }
+
+/**
+ * Scripted use of linked roadshows (USE_LINKS): round 1 lists them and the files of R1; round 2 reads
+ * page 2, the README and the first image of R1, searches for LINK-NEEDLE, looks at pages 1–2, reads
+ * R1's first upload by number and its HTML upload's page 1, and probes an unknown roadshow and a write.
+ */
+function mockLinkRound(toolMsgs: { content: string }[]): { name: string; args: Record<string, unknown> }[] | null {
+  if (toolMsgs.length === 0) return [{ name: 'list_linked_roadshows', args: {} }, { name: 'list_linked_roadshows', args: { roadshow: 'R1' } }];
+  if (toolMsgs.length === 2) {
+    let r1: { images?: { path: string }[]; uploads?: { file_id: string; type: string }[] } = {};
+    try {
+      r1 = JSON.parse(toolMsgs[1].content);
+    } catch {
+      /* no listing */
+    }
+    const html = r1.uploads?.find((u) => u.type === 'html');
+    return [
+      { name: 'read_linked_file', args: { roadshow: 'R1', page: 2 } },
+      { name: 'read_linked_file', args: { roadshow: 'R1', path: 'README.md' } },
+      { name: 'search_linked_roadshows', args: { query: 'LINK-NEEDLE' } },
+      { name: 'view_linked_page', args: { roadshow: 'R1', pages: [1, 2] } },
+      { name: 'read_linked_file', args: { roadshow: 'R1', path: r1.images?.[0]?.path ?? 'assets/none' } },
+      { name: 'read_text', args: { file_id: 'R1-F1' } },
+      { name: 'view_page', args: { file_id: html?.file_id ?? 'R1-F9', page: 1 } },
+      { name: 'read_linked_file', args: { roadshow: 'R9', path: 'README.md' } },
+      { name: 'write_linked_file', args: { roadshow: 'R1', path: 'README.md', content: 'x' } },
+    ];
+  }
+  return null;
+}
+
+/** The first image address a linked-roadshow listing returned (USE_LINK_IMAGE). */
+const linkedImage = (text: string) => text.match(/"url": "(\/api\/assets\/[\w-]+)"/)?.[1];
 
 /**
  * Scripted self-check: look at the layout report and outline, then fix the overflowing page with an
@@ -490,6 +523,9 @@ export async function startMockLlm(opts: MockOptions = {}) {
     // DRAW_CHART: page steps and edits draw MOCK_CHART first; an edit then appends it to the section.
     const called = (name: string) => body.messages.some((m: any) => m.role === 'assistant' && m.tool_calls?.some((c: any) => c.function.name === name));
     const drawChart = !review && !pageReview && text.includes('DRAW_CHART') && (pageStep || toolEdit) && (body.tools ?? []).some((t: any) => t.function.name === 'make_chart');
+    // USE_LINK_IMAGE: page steps and edits look up R1's images and put the first one on a page.
+    const linkImage =
+      !review && !pageReview && (toolEdit ? editRequest : pageStep ? text : '').includes('USE_LINK_IMAGE') && (body.tools ?? []).some((t: any) => t.function.name === 'list_linked_roadshows');
     const newChart = lastChart(toolMsgs.map((m: any) => String(m.content)).join('\n'));
     const toolCalls = !canCall
       ? null
@@ -506,15 +542,21 @@ export async function startMockLlm(opts: MockOptions = {}) {
           : null
         : planStep && text.includes('ASK_ME') && !toolMsgs.length
           ? [{ name: 'ask_user', args: { question: 'MOCK-QUESTION 面向谁？', options: ['投资人', '客户'] } }]
+        : linkImage && !called('list_linked_roadshows')
+          ? [{ name: 'list_linked_roadshows', args: { roadshow: 'R1' } }]
+        : linkImage && toolEdit && !called('edit_elements') && linkedImage(text)
+          ? [{ name: 'edit_elements', args: { page: 2, selector: 'section', insert: { position: 'append', html: `<img class="linked-img" src="${linkedImage(text)}" alt="关联图片">` } } }]
         : drawChart && !called('make_chart')
           ? [{ name: 'make_chart', args: MOCK_CHART }]
         : drawChart && toolEdit && newChart && !called('edit_elements')
           ? [{ name: 'edit_elements', args: { selector: 'section', insert: { position: 'append', html: newChart } } }]
         : toolEdit
-          ? ((text.includes('USE_TOOLS') ? mockToolRound(toolMsgs) : null) ?? mockEditRound(text, body.messages))
+          ? ((text.includes('USE_TOOLS') ? mockToolRound(toolMsgs) : null) ?? (editRequest.includes('USE_LINKS') ? mockLinkRound(toolMsgs) : null) ?? mockEditRound(text, body.messages))
           : text.includes('USE_TOOLS') && !pageStep
             ? mockToolRound(toolMsgs)
-            : null;
+            : text.includes('USE_LINKS') && planStep
+              ? mockLinkRound(toolMsgs)
+              : null;
     if (toolCalls) {
       streamToolCalls(res, toolCalls, text, !!body.stream);
       return;
