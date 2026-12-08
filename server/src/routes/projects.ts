@@ -239,6 +239,7 @@ export function projectRoutes(app: FastifyInstance, db: DB) {
       template: template ? { id: template.id, name: template.name } : null,
       assets: projectAssets(db, p.id).map((a) => publicAsset(db, a)),
       links: projectLinks(db, p.id).map((l) => publicLink(l, names)),
+      nextUploadNo: (p.upload_seq ?? 0) + 1,
     };
   });
 

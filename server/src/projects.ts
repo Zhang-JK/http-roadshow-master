@@ -76,6 +76,9 @@ export interface ProjectRow {
   folder_id: string | null;
   archived_at: number | null;
   archived_by: number | null;
+  /** The last upload number (F…) and link number (R…) handed out. */
+  upload_seq?: number;
+  link_seq?: number;
 }
 
 export interface JobRow {
