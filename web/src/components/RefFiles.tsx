@@ -19,31 +19,32 @@ export function addFiles(list: RefFile[], picked: FileList | null, defaultRole: 
   return [...list, ...added].slice(0, MAX_REF_FILES);
 }
 
-/** Uploads files to a project's assets, one request per role, and returns the new asset ids in pick order. */
+/** Uploads files to a project's assets in one request, so their upload numbers follow the pick order; returns the new asset ids in that order. */
 export async function uploadRefFiles(
   post: (url: string, body: FormData) => Promise<{ assets: { id: string }[] }>,
   projectId: string,
   files: RefFile[],
 ): Promise<string[]> {
-  const ids: string[] = [];
-  for (const role of ['embed', 'reference'] as const) {
-    const group = files.filter((f) => f.role === role);
-    if (!group.length) continue;
-    const fd = new FormData();
-    fd.append('role', role);
-    group.forEach((f) => fd.append('files', f.file, f.file.name));
-    const r = await post(`/api/projects/${projectId}/assets`, fd);
-    ids.push(...r.assets.map((a) => a.id));
-  }
-  return ids;
+  if (!files.length) return [];
+  const fd = new FormData();
+  fd.append('fileRoles', JSON.stringify(files.map((f) => f.role)));
+  files.forEach((f) => fd.append('files', f.file, f.file.name));
+  const r = await post(`/api/projects/${projectId}/assets`, fd);
+  return r.assets.map((a) => a.id);
 }
 
-export function RefFileList({ files, onChange }: { files: RefFile[]; onChange: (files: RefFile[]) => void }) {
+/** `startNo`: the upload number the first file will get (文件 N), shown so users can refer to the files by number. */
+export function RefFileList({ files, onChange, startNo }: { files: RefFile[]; onChange: (files: RefFile[]) => void; startNo?: number }) {
   if (!files.length) return null;
   return (
     <ul className="file-list ref-files" data-testid="ref-file-list">
       {files.map((f, i) => (
         <li key={`${f.file.name}-${i}`}>
+          {startNo !== undefined && (
+            <b className="file-no" title={`上传后是文件 ${startNo + i}：可在要求中写「文件 ${startNo + i}」「第 ${startNo + i} 个文件」或文件名来指代它`}>
+              文件 {startNo + i}
+            </b>
+          )}
           <span className="ref-name" title={f.file.name}>
             {isImageFile(f.file) ? '🖼' : isSlidesFile(f.file) ? '📊' : '📄'} {f.file.name}
           </span>

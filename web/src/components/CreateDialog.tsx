@@ -6,6 +6,7 @@ import { Modal } from './Modal';
 import { SlideFrame } from './SlideFrame';
 import { useToast } from './Toast';
 import { addFiles, RefFileList, SLIDES_ACCEPT, TEXT_ACCEPT, isSlidesFile, type AssetRole, type RefFile } from './RefFiles';
+import { LinkChips, LinkPicker } from './LinkPicker';
 
 const STYLE_PRESETS = ['极简商务', '科技深色', '清新活力', '高端金融', '学术严谨', '国潮东方', '杂志排版', '渐变玻璃拟态'];
 const PURPOSE_PRESETS = ['融资路演', '产品发布会', '年度工作汇报', '项目立项评审', '招商推介', '课程/培训'];
@@ -62,7 +63,7 @@ function FilePicker({ files, setFiles, accept, hint, defaultRole }: { files: Ref
         <span>📎 点击选择文件</span>
         <small>{hint}</small>
       </label>
-      <RefFileList files={files} onChange={setFiles} />
+      <RefFileList files={files} onChange={setFiles} startNo={1} />
     </div>
   );
 }
@@ -88,6 +89,8 @@ export function CreateDialog({ type, folderId, onClose, onCreated }: Props) {
     height: '1080',
   });
   const [files, setFiles] = useState<RefFile[]>([]);
+  const [links, setLinks] = useState<Project[]>([]);
+  const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
   const set = (k: keyof typeof f) => (v: string) => setF((s) => ({ ...s, [k]: v }));
 
@@ -117,6 +120,7 @@ export function CreateDialog({ type, folderId, onClose, onCreated }: Props) {
       if (type === 'deck') {
         fd.append('templateId', templateId);
         fd.append('folderId', folder);
+        if (links.length) fd.append('linkedProjectIds', JSON.stringify(links.map((p) => p.id)));
       }
       fd.append('fileRoles', JSON.stringify(files.map((x) => x.role)));
       files.forEach((x) => fd.append('files', x.file, x.file.name));
@@ -250,6 +254,23 @@ export function CreateDialog({ type, folderId, onClose, onCreated }: Props) {
             />
           </label>
         )}
+        {type === 'deck' && (
+          <div className="field full">
+            <span>关联其他路演（可选，只读）</span>
+            <div className="link-field">
+              <LinkChips
+                links={links.map((p, i) => ({ id: p.id, name: p.name, type: p.type, pageCount: p.pageCount, ref: `R${i + 1}` }))}
+                onRemove={(id) => setLinks((l) => l.filter((p) => p.id !== id))}
+              />
+              <button type="button" className="btn btn-sm" onClick={() => setPicking(true)} data-testid="add-link">
+                🔗 选择路演 / 模板
+              </button>
+            </div>
+            <small className="muted">
+              新材料需要引用其他路演的数据、图表、图片或版式时选择它们：AI 可以只读查阅其 README、样式、每页 HTML 与截图、图片和上传的文件，不会修改它们。在内容里可以用 R1、R2 或名称指代。
+            </small>
+          </div>
+        )}
         {type === 'template' && (
           <label className="field">
             <span>版式页数</span>
@@ -285,11 +306,21 @@ export function CreateDialog({ type, folderId, onClose, onCreated }: Props) {
             hint={
               type === 'template'
                 ? '参考图或 PPT/PDF/HTML 会逐页转成图片交给 AI 模仿风格，AI 还可只读查阅原始文件；Logo 等可切换为“嵌入页面”（最多 12 个）'
-                : '图片可嵌入页面或仅作参考；PPT/PDF/HTML 会逐页转成图片并提取文字；大文件由 AI 用只读工具按需查阅'
+                : '图片可嵌入页面或仅作参考；PPT/PDF/HTML 会逐页转成图片并提取文字；大文件由 AI 用只读工具按需查阅。文件按选择顺序编号，内容里可写「文件 1」「第 2 个文件」或文件名来指代'
             }
           />
         </div>
       </div>
+      {picking && (
+        <LinkPicker
+          linked={links.map((p) => p.id)}
+          onClose={() => setPicking(false)}
+          onPick={(picked) => {
+            setLinks((l) => [...l, ...picked]);
+            setPicking(false);
+          }}
+        />
+      )}
     </Modal>
   );
 }
