@@ -555,8 +555,10 @@ export async function chatWithTools(db: DB, userId: number, messages: ChatMessag
       toolCallCount++;
       let args: Record<string, unknown> = {};
       let out: ToolOutput;
+      let parsed = false;
       try {
         args = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
+        parsed = true;
         onTool?.(tc.function.name, args, round + 1);
         out = await execute(tc.function.name, args);
       } catch (e) {
@@ -564,7 +566,9 @@ export async function chatWithTools(db: DB, userId: number, messages: ChatMessag
           content:
             r.finishReason === 'length'
               ? '错误：回复达到「最大输出 tokens」上限被截断，这个工具调用的参数不完整，未执行。请把修改拆成更小的步骤（例如每次只写一个文件或一页，或用 edit_elements / replace_in_draft 做局部修改）。'
-              : `错误：工具参数无法解析（${(e as Error).message}），请传入合法的 JSON 参数`,
+              : parsed
+                ? `错误：${(e as Error).message}`
+                : `错误：工具参数无法解析（${(e as Error).message}），请传入合法的 JSON 参数`,
         };
       }
       let content = out.content;
