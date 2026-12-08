@@ -7,7 +7,8 @@ import { config } from './config.js';
 import { HttpError, requireMcpCaller, type ServiceUser } from './auth.js';
 import { ASPECTS, type DeckDoc } from './deck.js';
 import { chartsAvailable } from './charts.js';
-import { isChart, makeAssetResolver, projectAssets, saveAsset, slideAssets, type AssetRow } from './assets.js';
+import { isChart, makeAssetResolver, projectAssets, saveAsset, slideAssets, uploadId, type AssetRow } from './assets.js';
+import { addLinks, LinkError, MAX_LINKS, projectLinks } from './links.js';
 import { MAX_UPLOAD_FILES, createFromForm, type UploadFile } from './create.js';
 import {
   deleteProject,
@@ -226,6 +227,13 @@ const fileItemSchema = {
   additionalProperties: false,
 };
 
+const linkedSchema = (what: string) => ({
+  type: 'array',
+  maxItems: MAX_LINKS,
+  items: { type: 'string' },
+  description: `${what} (关联路演): projectIds of decks made through MCP (list_roadshow_slides) or templateIds (list_roadshow_templates) whose content the generator may read and reuse, read-only: their text, data, tables, charts, images, page layouts and uploaded files. Name what to take from which one in the request; the generator refers to them as R1, R2… in the order linked. At most ${MAX_LINKS} per deck.`,
+});
+
 const projectIdSchema = { type: 'string', description: 'projectId from list_roadshow_slides or create_roadshow_slides.' };
 const folderIdSchema = (what: string) => ({
   type: 'string',
@@ -312,6 +320,7 @@ The deck can only show what you send, and the generator does not make up numbers
             items: fileItemSchema,
           },
           folderId: folderIdSchema('The folder to create the deck in (omit for the top level)'),
+          linkedProjectIds: linkedSchema('Other roadshows to take material from'),
         },
         required: ['templateId', 'name', 'content'],
         additionalProperties: false,
@@ -402,6 +411,7 @@ Send the new data in full, as for create_roadshow_slides: new or corrected numbe
             items: fileItemSchema,
           },
           folderId: folderIdSchema('Move the deck to this folder'),
+          linkedProjectIds: linkedSchema('More roadshows to take material from with this change (needs instructions; ones linked before stay linked)'),
           archived: {
             type: 'boolean',
             description: 'true archives the deck (归档: listed apart on the web page, collapsed; it still opens, exports and updates), false brings it back.',
@@ -658,6 +668,7 @@ function decodeFiles(args: Args): UploadFile[] {
 }
 
 const publicAsset = (db: DB, a: AssetRow) => ({
+  ...(uploadId(a) ? { fileId: uploadId(a) } : {}),
   filename: a.filename,
   kind: isChart(a) ? 'chart' : a.kind,
   role: a.role,
@@ -674,6 +685,26 @@ export async function mcpRoutes(app: FastifyInstance, db: DB) {
     }
     return p;
   }
+
+  /** MCP accounts may link their own decks and ready templates that are not archived. */
+  const linkable = (svc: ServiceUser) => (p: ProjectRow) =>
+    p.type === 'deck'
+      ? p.created_by === svc.id
+        ? undefined
+        : `No deck "${p.id}" created through MCP. Call list_roadshow_slides to find the projectId.`
+      : p.archived_at || p.status !== 'ready'
+        ? `Template "${p.id}" is not available. Call list_roadshow_templates to find a templateId.`
+        : undefined;
+
+  function linkIdsArg(args: Args): string[] | undefined {
+    const v = args.linkedProjectIds;
+    if (v === undefined || v === null) return undefined;
+    if (!Array.isArray(v) || v.some((x) => typeof x !== 'string' || !x.trim())) throw new ToolError('"linkedProjectIds" must be an array of projectIds');
+    if (v.length > MAX_LINKS) throw new ToolError(`"linkedProjectIds" takes at most ${MAX_LINKS} projectIds`);
+    return v.map((x: string) => x.trim());
+  }
+
+  const linkedOf = (id: string) => projectLinks(db, id).map((l) => ({ ref: l.rid, projectId: l.project.id, type: l.project.type, name: l.project.name }));
 
   /** A folderId argument: undefined when absent, null for the top level, else an existing folder. */
   function folderIdArg(args: Args, key: string): string | null | undefined {
@@ -749,12 +780,21 @@ export async function mcpRoutes(app: FastifyInstance, db: DB) {
       height: intArg(args, 'height', 320, 4000),
       folderId: folderIdArg(args, 'folderId') ?? undefined,
     };
+    const linkIds = linkIdsArg(args);
+    if (linkIds?.length) fields.linkedProjectIds = JSON.stringify(linkIds);
     if (fields.aspect !== 'template' && fields.aspect !== 'custom' && !ASPECTS[fields.aspect!]) {
       throw new ToolError(`"aspect" must be one of: template, ${Object.keys(ASPECTS).join(', ')}, custom`);
     }
     if (fields.aspect === 'custom' && (!fields.width || !fields.height)) throw new ToolError('aspect "custom" needs width and height');
     const files = decodeFiles(args);
-    const { project, job } = await createFromForm(db, svc.id, fields, files, { askUser: false });
+    let created: Awaited<ReturnType<typeof createFromForm>>;
+    try {
+      created = await createFromForm(db, svc.id, fields, files, { askUser: false }, linkable(svc));
+    } catch (e) {
+      if (linkIds?.length && e instanceof HttpError && e.statusCode === 400) throw new ToolError(e.message);
+      throw e;
+    }
+    const { project, job } = created;
     req.log.info({ projectId: project.id, jobId: job.id, files: files.length }, 'mcp create_roadshow_slides');
     const assets = projectAssets(db, project.id).map((a) => publicAsset(db, a));
     const result = {
@@ -765,6 +805,7 @@ export async function mcpRoutes(app: FastifyInstance, db: DB) {
       folder: folderOf(project.folder_id),
       size: `${projectDoc(project)?.width}×${projectDoc(project)?.height}`,
       files: assets,
+      ...(linkIds?.length ? { linkedRoadshows: linkedOf(project.id) } : {}),
       editorUrl: `${baseUrl(req)}/p/${project.id}`,
       next: `Generation takes a few minutes. Call get_roadshow_slides_status with projectId "${project.id}" until status is "ready".`,
     };
@@ -933,6 +974,7 @@ export async function mcpRoutes(app: FastifyInstance, db: DB) {
         notes: str(b.notes),
       },
       files: projectAssets(db, p.id).map((a) => ({ ...publicAsset(db, a), uploadedAt: iso(a.created_at), uploadedBy: a.created_by ? names.get(a.created_by) ?? null : null })),
+      linkedRoadshows: linkedOf(p.id),
       history: history(db, p.id, names),
       ...(failed.length ? { failedRequests: failed.map((j) => publicJob(db, j, names, j.user_id === svc.id)) } : {}),
       ...(mcpJob ? { lastRequest: publicJob(db, mcpJob, names) } : {}),
@@ -957,7 +999,10 @@ export async function mcpRoutes(app: FastifyInstance, db: DB) {
     if (!instructions && !name && folderId === undefined && archived === undefined) {
       throw new ToolError('Give instructions (what to change, with the new data), a new name, a folderId to move the deck, archived, or several of them');
     }
-    if (!instructions && (files.length || pageNo)) throw new ToolError('files and page go with instructions: say what to change and how to use the files');
+    const linkIds = linkIdsArg(args);
+    if (!instructions && (files.length || pageNo || linkIds?.length)) {
+      throw new ToolError('files, page and linkedProjectIds go with instructions: say what to change and how to use them');
+    }
     let pageId: string | undefined;
     if (instructions) {
       if (p.status === 'generating') throw new ToolError(`Deck "${p.id}" is still being generated. Wait with get_roadshow_slides_status until it is "ready".`);
@@ -972,6 +1017,14 @@ export async function mcpRoutes(app: FastifyInstance, db: DB) {
       const running = latestMcpJob(db, p.id, svc.id);
       if (isActive(running)) {
         throw new ToolError(`An update of deck "${p.id}" is still running (jobId ${running!.id}). Wait with get_roadshow_slides_status until it is "ready", then send the next change.`);
+      }
+      if (linkIds?.length) {
+        try {
+          addLinks(db, p.id, svc.id, linkIds, linkable(svc));
+        } catch (e) {
+          if (e instanceof LinkError) throw new ToolError(e.message);
+          throw e;
+        }
       }
     }
     if (folderId !== undefined) moveToFolder(db, p, folderId);
@@ -988,6 +1041,7 @@ export async function mcpRoutes(app: FastifyInstance, db: DB) {
           pageId,
           elementIds: [],
           attachmentIds: saved.map((a) => a.id),
+          ...(linkIds?.length ? { linkIds } : {}),
           askUser: false,
         });
       } catch (e) {
@@ -1005,6 +1059,7 @@ export async function mcpRoutes(app: FastifyInstance, db: DB) {
       folder: folderOf(project.folder_id),
       archived: !!project.archived_at,
       ...(job ? { jobId: job.id, scope: pageNo ? `page ${pageNo}` : 'deck', files: saved.map((a) => publicAsset(db, a)) } : {}),
+      ...(linkIds?.length ? { linkedRoadshows: linkedOf(project.id) } : {}),
       editorUrl: `${baseUrl(req)}/p/${project.id}`,
       next: job
         ? `The change takes a few minutes. Call get_roadshow_slides_status with projectId "${project.id}" until status is "ready", then check lastRequest.`
