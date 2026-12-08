@@ -198,6 +198,30 @@ export const MIGRATIONS: string[] = [
   ALTER TABLE projects ADD COLUMN archived_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
   CREATE INDEX idx_projects_folder ON projects(folder_id);
   `,
+  // Uploads are numbered per project in upload order (文件 1, 2, 3…; numbers are not reused), so users
+  // and the model can name them; generated images (charts, logos, copies) are not numbered.
+  // Decks can link other decks and templates, whose files the model may read (links.ts).
+  `
+  ALTER TABLE assets ADD COLUMN origin TEXT NOT NULL DEFAULT 'upload';
+  ALTER TABLE assets ADD COLUMN upload_no INTEGER;
+  ALTER TABLE assets ADD COLUMN copied_from TEXT;
+  UPDATE assets SET origin = 'chart'
+    WHERE parent_id IS NULL AND mime = 'image/svg+xml' AND substr(extracted_text, 1, 11) = 'make_chart ';
+  UPDATE assets SET upload_no = (
+    SELECT COUNT(*) FROM assets a WHERE a.project_id = assets.project_id AND a.parent_id IS NULL AND a.origin = 'upload'
+      AND (a.created_at < assets.created_at OR (a.created_at = assets.created_at AND a.rowid <= assets.rowid))
+  ) WHERE project_id IS NOT NULL AND parent_id IS NULL AND origin = 'upload';
+  CREATE INDEX idx_assets_upload ON assets(project_id, upload_no);
+  CREATE TABLE project_links (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    linked_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    link_no INTEGER NOT NULL,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, linked_id)
+  );
+  CREATE INDEX idx_links_linked ON project_links(linked_id);
+  `,
 ];
 
 /** Service account the MCP endpoint acts as; it has a token instead of a password. */

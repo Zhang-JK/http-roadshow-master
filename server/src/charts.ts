@@ -147,7 +147,7 @@ export function createChartTools(db: DB, projectId: string, userId: number, onSa
         return { content: `错误：图表没有画出来：${(e as Error).message}。请修正参数后重试。` };
       }
       const label = String(alt || spec.title || `${spec.type} 图表`).slice(0, 80);
-      const row = await saveAsset(db, projectId, userId, `图表-${slug(label)}.svg`, 'image/svg+xml', Buffer.from(r.svg), 'embed');
+      const row = await saveAsset(db, projectId, userId, `图表-${slug(label)}.svg`, 'image/svg+xml', Buffer.from(r.svg), 'embed', 'chart');
       db.prepare('UPDATE assets SET extracted_text = ? WHERE id = ?').run(CHART_MARK + JSON.stringify(spec), row.id);
       onSaved?.(row);
       const url = `/api/assets/${row.id}`;

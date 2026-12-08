@@ -10,6 +10,8 @@ import type { AssetRef } from './prompts.js';
 import { renderHtmlReference } from './render.js';
 
 export type AssetRole = 'embed' | 'reference';
+/** upload: a file a user sent (numbered); the rest the system made: make_chart, use_logo, a copy from a linked project. */
+export type AssetOrigin = 'upload' | 'chart' | 'logo' | 'copy';
 
 export interface AssetRow {
   id: string;
@@ -24,6 +26,11 @@ export interface AssetRow {
   parent_id: string | null;
   page_no: number | null;
   role: AssetRole;
+  origin: AssetOrigin;
+  /** Uploads only: 1, 2, 3… in upload order within the project; numbers of deleted files are not reused. */
+  upload_no: number | null;
+  /** Copies: the asset of the linked project this was copied from. */
+  copied_from: string | null;
 }
 
 const TEXT_EXT = /\.(txt|md|markdown|csv|tsv|json|xml|ya?ml|log)$/i;
@@ -114,10 +121,16 @@ export function exportSlides(file: string, maxPages = MAX_SLIDES): Promise<{ ima
 const insertAsset = (db: DB, row: AssetRow) =>
   db
     .prepare(
-      `INSERT INTO assets (id, project_id, filename, mime, size, kind, extracted_text, created_by, created_at, parent_id, page_no, role)
-       VALUES (@id, @project_id, @filename, @mime, @size, @kind, @extracted_text, @created_by, @created_at, @parent_id, @page_no, @role)`,
+      `INSERT INTO assets (id, project_id, filename, mime, size, kind, extracted_text, created_by, created_at, parent_id, page_no, role, origin, upload_no, copied_from)
+       VALUES (@id, @project_id, @filename, @mime, @size, @kind, @extracted_text, @created_by, @created_at, @parent_id, @page_no, @role, @origin, @upload_no, @copied_from)`,
     )
     .run(row);
+
+const nextUploadNo = (db: DB, projectId: string) =>
+  (db.prepare('SELECT COALESCE(MAX(upload_no), 0) + 1 AS n FROM assets WHERE project_id = ?').get(projectId) as { n: number }).n;
+
+/** The file id users and the model know an upload by: F1, F2, … */
+export const uploadId = (a: Pick<AssetRow, 'upload_no'>) => (a.upload_no ? `F${a.upload_no}` : undefined);
 
 export async function saveAsset(
   db: DB,
@@ -127,6 +140,7 @@ export async function saveAsset(
   mime: string,
   buf: Buffer,
   role: AssetRole = 'embed',
+  origin: AssetOrigin = 'upload',
 ): Promise<AssetRow> {
   const id = nanoid(21);
   const kind = mime.startsWith('image/') ? 'image' : 'document';
@@ -171,8 +185,12 @@ export async function saveAsset(
     parent_id: null,
     page_no: null,
     role: kind === 'image' ? role : 'reference',
+    origin,
+    upload_no: null,
+    copied_from: null,
   };
   db.transaction(() => {
+    if (origin === 'upload' && projectId) row.upload_no = nextUploadNo(db, projectId);
     insertAsset(db, row);
     slides.forEach((img, i) => {
       const sid = nanoid(21);
@@ -188,16 +206,56 @@ export async function saveAsset(
         parent_id: id,
         page_no: i + 1,
         role: 'reference',
+        upload_no: null,
       });
     });
   })();
   return row;
 }
 
-/** Top-level uploads of a project (slide images exported from a file hang off their parent). */
+/**
+ * An image of another project (or a page image of its upload) as an image of `projectId`, for pages
+ * that reuse it; the same source is copied once per project.
+ */
+export function copyAsset(db: DB, projectId: string, userId: number | null, source: AssetRow): AssetRow {
+  const existing = db.prepare('SELECT * FROM assets WHERE project_id = ? AND copied_from = ? AND parent_id IS NULL').get(projectId, source.id) as
+    | AssetRow
+    | undefined;
+  if (existing && fs.existsSync(assetPath(existing.id))) return existing;
+  const row: AssetRow = {
+    id: nanoid(21),
+    project_id: projectId,
+    filename: source.kind === 'slide' ? `${source.filename}.jpg` : source.filename,
+    mime: source.mime,
+    size: source.size,
+    kind: 'image',
+    // A chart keeps its spec, so it can be redrawn here with new data.
+    extracted_text: isChart(source) ? source.extracted_text : null,
+    created_by: userId,
+    created_at: Date.now(),
+    parent_id: null,
+    page_no: null,
+    role: 'embed',
+    origin: 'copy',
+    upload_no: null,
+    copied_from: source.id,
+  };
+  fs.copyFileSync(assetPath(source.id), assetPath(row.id));
+  insertAsset(db, row);
+  return row;
+}
+
+/** Top-level assets of a project: uploads and generated images (slide images exported from a file hang off their parent). */
 export function projectAssets(db: DB, projectId: string): AssetRow[] {
   return db
-    .prepare('SELECT * FROM assets WHERE project_id = ? AND parent_id IS NULL ORDER BY created_at')
+    .prepare('SELECT * FROM assets WHERE project_id = ? AND parent_id IS NULL ORDER BY created_at, rowid')
+    .all(projectId) as AssetRow[];
+}
+
+/** The files users uploaded to a project, by upload number. */
+export function uploadedAssets(db: DB, projectId: string): AssetRow[] {
+  return db
+    .prepare(`SELECT * FROM assets WHERE project_id = ? AND parent_id IS NULL AND origin = 'upload' ORDER BY upload_no, created_at`)
     .all(projectId) as AssetRow[];
 }
 
@@ -229,6 +287,7 @@ export function toAssetRefs(db: DB, rows: AssetRow[], withData: boolean, fileIds
       role: r.role,
       text: r.extracted_text,
       fileId: fileIds?.get(r.id),
+      uploadNo: r.origin === 'upload' ? (r.upload_no ?? undefined) : undefined,
       fileType: fileType(r),
     };
     // Model APIs take raster images only; a chart is described by its spec instead.
