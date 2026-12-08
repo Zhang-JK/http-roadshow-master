@@ -34,10 +34,11 @@ import { logEdit, plannedPages, readmeFromBrief } from './files.js';
 import { checkProject } from './projectCheck.js';
 import { describeGenerateState, generateFiles, type GenerateState, type PageLook } from './generate.js';
 import { createParallelEditTools, PARALLEL_EDIT_TOOL, type ParallelEditContext } from './parallelEdit.js';
-import { assetPath, assetsByIds, isChart, makeAssetResolver, projectAssets, toAssetRefs, type AssetRow } from './assets.js';
+import { assetPath, assetsByIds, makeAssetResolver, projectAssets, toAssetRefs, uploadedAssets } from './assets.js';
 import { chartsAvailable, createChartTools } from './charts.js';
 import { createLogoTools } from './logos.js';
-import { assignFileIds, createFileTools, type FileTools } from './fileTools.js';
+import { assignFileIds, createFileTools, mentionedFiles, type FileTools } from './fileTools.js';
+import { addLinks, adoptLinkedAssets, createLinkTools, linkedUploads, linksNote, projectLinks, type LinkedProject } from './links.js';
 import { inspectLayout, renderPageImages } from './render.js';
 import { askQuestion, asksForAll, cancelQuestion, createAskTools, type QaEntry } from './questions.js';
 import {
@@ -112,6 +113,8 @@ export interface EditInput {
   elementIds?: string[];
   /** Project assets uploaded together with this edit; sent to the model with their images. */
   attachmentIds?: string[];
+  /** Roadshows linked to the deck with this edit (read-only references from now on). */
+  linkIds?: string[];
   /** False for callers that cannot answer (MCP): the model must not pause to ask the user. */
   askUser?: false;
 }
@@ -159,6 +162,7 @@ export interface VersionMeta {
 export function commitVersion(db: DB, projectId: string, userId: number, doc: DeckDoc, meta: VersionMeta): { versionId: number; summary: DiffSummary } {
   const project = getProject(db, projectId);
   if (!project) throw new Error('项目不存在');
+  doc = adoptLinkedAssets(db, projectId, userId, doc);
   const before = projectDoc(project);
   const summary = diffDocs(before && before.pages.length ? before : null, doc);
   if (meta.textEdit) summary.textEdit = meta.textEdit;
@@ -342,7 +346,15 @@ function describeTool(name: string, args: Record<string, unknown>): string {
     case 'search_files':
       return `搜索“${String(args.query ?? '').slice(0, 20)}”`;
     case 'view_page':
-      return `查看 ${f} 第 ${args.page} 页`;
+      return `查看 ${f} 第 ${pages || args.page || 1} 页`;
+    case 'list_linked_roadshows':
+      return args.roadshow ? `查看关联路演 ${String(args.roadshow)} 的文件` : '列出关联路演';
+    case 'read_linked_file':
+      return `读取关联路演 ${String(args.roadshow ?? '')} 的 ${args.page ? `第 ${args.page} 页` : String(args.path ?? '')}`;
+    case 'view_linked_page':
+      return `查看关联路演 ${String(args.roadshow ?? '')} 第 ${pages || args.page || 1} 页`;
+    case 'search_linked_roadshows':
+      return `在关联路演中搜索“${String(args.query ?? '').slice(0, 20)}”`;
     case 'list_archive':
       return `查看 ${f} 内部结构`;
     case 'read_archive_entry':
@@ -352,13 +364,31 @@ function describeTool(name: string, args: Record<string, unknown>): string {
   }
 }
 
-/** Sets up the read-only file tools over the given uploads; returns undefined when there are none. */
-function fileToolsFor(db: DB, rows: AssetRow[]): { tools: FileTools; ids: Map<string, string> } | undefined {
-  rows = rows.filter((r) => !isChart(r));
-  if (!rows.length) return undefined;
-  const files = assignFileIds(rows);
-  return { tools: createFileTools(db, files), ids: new Map([...files].map(([fid, r]) => [r.id, fid])) };
+interface ReferenceTools {
+  tools: FileTools;
+  /** Asset id → file id (F1, …) of the project's own uploads. */
+  ids: Map<string, string>;
+  links: LinkedProject[];
 }
+
+/**
+ * The read-only tools over the project's uploads (F1, F2… by upload order) and over the roadshows it
+ * links to (their files, and their uploads as R1-F1…); undefined when there is neither.
+ */
+function fileToolsFor(db: DB, projectId: string): ReferenceTools | undefined {
+  const own = assignFileIds(uploadedAssets(db, projectId));
+  const links = projectLinks(db, projectId);
+  const files = new Map([...own, ...linkedUploads(db, links)]);
+  if (!files.size && !links.length) return undefined;
+  return {
+    tools: combineTools(files.size ? createFileTools(db, files) : undefined, links.length ? createLinkTools(db, links) : undefined),
+    ids: new Map([...own].map(([fid, r]) => [r.id, fid])),
+    links,
+  };
+}
+
+const withLinksNote = (db: DB, messages: ChatMessage[], ft: ReferenceTools | undefined, focus?: string[]) =>
+  ft?.links.length ? withNote(messages, linksNote(db, ft.links, focus)) : messages;
 
 const toolStage = (name: string, args: Record<string, unknown>, phase = '自检') =>
   name === 'ask_user' || name === 'extend_scope'
@@ -400,11 +430,22 @@ const parallelLimit = (db: DB) => Math.min(Number(getSettings(db).genParallel) |
 const GENERATION_REQUEST = '按 README.md 的需求、风格约定与页面规划完成这份材料，并修正审阅与交付检查发现的问题';
 
 /** edit_pages_in_parallel for a whole-deck tool edit or the review of a whole draft: its groups go to sub-agents with the reference and chart tools. */
-function groupEditTools(db: DB, jobId: string, userId: number, draft: Draft, ctx: ParallelEditContext, tools: FileTools | undefined, parallel: number): FileTools {
+function groupEditTools(
+  db: DB,
+  jobId: string,
+  userId: number,
+  draft: Draft,
+  ctx: ParallelEditContext,
+  tools: FileTools | undefined,
+  parallel: number,
+  note?: string,
+): FileTools {
   const progress = sharedProgress(jobId);
   return createParallelEditTools(draft, ctx, {
     call: (messages, stage) =>
-      runStep(db, jobId, userId, withToolNotes(messages, tools, 'write'), tools, stage, true, progress.report(stage)).finally(() => progress.done(stage)),
+      runStep(db, jobId, userId, withToolNotes(note ? withNote(messages, note) : messages, tools, 'write'), tools, stage, true, progress.report(stage)).finally(() =>
+        progress.done(stage),
+      ),
     lookAt: getSettings(db).pageReview === false ? undefined : (d) => lookAtPages(db, d),
     resolver: makeAssetResolver(db),
     onStage: progress.setStage,
@@ -712,7 +753,9 @@ function runGeneration(db: DB, job: JobRow, userId: number, cp: JobCheckpoint = 
       const meta = JSON.parse(project.meta);
       const base = projectDoc(project)!;
       const rows = projectAssets(db, projectId);
-      const ft = fileToolsFor(db, rows);
+      const ft = fileToolsFor(db, projectId);
+      const linkNote = ft?.links.length ? linksNote(db, ft.links) : '';
+      const withLinks = (messages: ChatMessage[]) => (linkNote ? withNote(messages, linkNote) : messages);
       const assets = toAssetRefs(db, rows, true, ft?.ids);
       const settings = getSettings(db);
       const ask = askToolsFor(db, job);
@@ -732,6 +775,7 @@ function runGeneration(db: DB, job: JobRow, userId: number, cp: JobCheckpoint = 
             { base, kind: project.type, brief: meta.brief, template, assets },
             {
               call: (messages, stage, step) => {
+                messages = withLinks(messages);
                 if (step === 'plan') {
                   messages = withToolNotes(messages, media, 'plan');
                   if (ask) messages = withNote(messages, ASK_NOTE);
@@ -759,10 +803,11 @@ function runGeneration(db: DB, job: JobRow, userId: number, cp: JobCheckpoint = 
           );
           draft = Draft.ofDocument(assignIds({ ...doc, title: project.name }, { keepScripts: true }));
           draft.expectedPages = plannedPages(draft.view().readme ?? '').map((p) => p.path);
-          reviewContext = buildReviewContext(doc, project.type);
+          reviewContext = withLinks(buildReviewContext(doc, project.type));
         } else {
-          reviewContext =
-            project.type === 'template' ? buildTemplatePrompt(base, meta.brief, assets) : buildDeckPrompt(base, template, meta.brief, assets);
+          reviewContext = withLinks(
+            project.type === 'template' ? buildTemplatePrompt(base, meta.brief, assets) : buildDeckPrompt(base, template, meta.brief, assets),
+          );
           let messages = withToolNotes(reviewContext, media, 'both');
           if (ask) messages = withNote(messages, ASK_NOTE);
           const text = await runLlm(db, job.id, userId, messages, combineTools(ft?.tools, media, ask), {
@@ -788,7 +833,7 @@ function runGeneration(db: DB, job: JobRow, userId: number, cp: JobCheckpoint = 
       await selfReview(db, job.id, userId, draft, reviewContext, ft?.tools, false, undefined, {
         delegate:
           reviewParallel > 1
-            ? groupEditTools(db, job.id, userId, draft, { request: GENERATION_REQUEST, kind: project.type, assets }, combineTools(ft?.tools, media), reviewParallel)
+            ? groupEditTools(db, job.id, userId, draft, { request: GENERATION_REQUEST, kind: project.type, assets }, combineTools(ft?.tools, media), reviewParallel, linkNote)
             : undefined,
         media,
         checks: project.type === 'deck' ? DECK_REVIEW_POINTS : undefined,
@@ -848,6 +893,7 @@ export function startEdit(db: DB, projectId: string, userId: number, input: Edit
   if (scope !== 'global') {
     if (!input.pageId || !doc.pages.some((p) => p.id === input.pageId)) throw new Error('请指定要修改的页面');
   }
+  if (input.linkIds?.length) addLinks(db, projectId, userId, input.linkIds);
   const job = createJob(db, projectId, userId, 'edit', { ...input, scope, elementIds });
   runEdit(db, job, userId);
   return job;
@@ -863,11 +909,9 @@ function runEdit(db: DB, job: JobRow, userId: number, cp: JobCheckpoint = {}) {
   void (async () => {
     try {
       updateJob(db, job.id, { status: 'running' });
-      const attachmentIds = input.attachmentIds ?? [];
-      const attachedRows = assetsByIds(db, projectId, attachmentIds);
-      const otherRows = projectAssets(db, projectId).filter((a) => !attachmentIds.includes(a.id));
-      const ft = fileToolsFor(db, [...otherRows, ...attachedRows]);
-      const ctx = cp.edit ? { edit: cp.edit } : await prepareEdit(db, job, input, ft?.ids);
+      const ft = fileToolsFor(db, projectId);
+      const linkNote = ft?.links.length ? linksNote(db, ft.links, input.linkIds) : '';
+      const ctx = cp.edit ? { edit: cp.edit } : await prepareEdit(db, job, input, ft);
       const { snapshot, messages, mode, parallel } = ctx.edit;
       const project = getProject(db, projectId)!;
       const media = mediaToolsFor(db, project, userId);
@@ -881,7 +925,7 @@ function runEdit(db: DB, job: JobRow, userId: number, cp: JobCheckpoint = {}) {
           const fileTools = media ? combineTools(ft?.tools, media) : ft?.tools;
           const groups =
             parallel && scope === 'global'
-              ? groupEditTools(db, job.id, userId, d, { request: input.prompt, kind: project.type, assets: toAssetRefs(db, projectAssets(db, projectId), false, ft?.ids) }, fileTools, parallel)
+              ? groupEditTools(db, job.id, userId, d, { request: input.prompt, kind: project.type, assets: toAssetRefs(db, projectAssets(db, projectId), false, ft?.ids) }, fileTools, parallel, linkNote)
               : undefined;
           await editWithTools(db, job.id, userId, d, prompt, fileTools, combineTools(askToolsFor(db, job, { draft: d, prompt: input.prompt }), groups), {
             resume: cp.tools?.loop,
@@ -903,7 +947,7 @@ function runEdit(db: DB, job: JobRow, userId: number, cp: JobCheckpoint = {}) {
       await selfReview(db, job.id, userId, draft, messages, ft?.tools, mode === 'tools', snapshot, {
         delegate:
           reviewParallel > 1
-            ? groupEditTools(db, job.id, userId, draft, { request: input.prompt, kind: project.type, assets: toAssetRefs(db, projectAssets(db, projectId), false, ft?.ids) }, media ? combineTools(ft?.tools, media) : ft?.tools, reviewParallel)
+            ? groupEditTools(db, job.id, userId, draft, { request: input.prompt, kind: project.type, assets: toAssetRefs(db, projectAssets(db, projectId), false, ft?.ids) }, media ? combineTools(ft?.tools, media) : ft?.tools, reviewParallel, linkNote)
             : undefined,
         media,
         checks: project.type === 'deck' && scope === 'global' ? DECK_REVIEW_POINTS : undefined,
@@ -950,7 +994,8 @@ function runEdit(db: DB, job: JobRow, userId: number, cp: JobCheckpoint = {}) {
 }
 
 /** The document as the edit finds it and the prompt for the model. */
-async function prepareEdit(db: DB, job: JobRow, input: EditInput, fileIds?: Map<string, string>): Promise<Required<Pick<JobCheckpoint, 'edit'>>> {
+async function prepareEdit(db: DB, job: JobRow, input: EditInput, ft?: ReferenceTools): Promise<Required<Pick<JobCheckpoint, 'edit'>>> {
+  const fileIds = ft?.ids;
   const projectId = job.project_id;
   const { scope } = input;
   const elementIds = input.elementIds ?? [];
@@ -959,9 +1004,11 @@ async function prepareEdit(db: DB, job: JobRow, input: EditInput, fileIds?: Map<
   const snapshot = withReadme(project);
   const attachmentIds = input.attachmentIds ?? [];
   const attachments = toAssetRefs(db, assetsByIds(db, projectId, attachmentIds), true, fileIds);
+  const mentionedIds = mentionedFiles(input.prompt, assignFileIds(uploadedAssets(db, projectId))).filter((id) => !attachmentIds.includes(id));
+  const mentioned = toAssetRefs(db, assetsByIds(db, projectId, mentionedIds), true, fileIds);
   const assets = toAssetRefs(
     db,
-    projectAssets(db, projectId).filter((a) => !attachmentIds.includes(a.id)),
+    projectAssets(db, projectId).filter((a) => !attachmentIds.includes(a.id) && !mentionedIds.includes(a.id)),
     false,
     fileIds,
   );
@@ -1002,6 +1049,7 @@ async function prepareEdit(db: DB, job: JobRow, input: EditInput, fileIds?: Map<
       elements,
       screenshot,
       attachments,
+      mentioned,
       ask: canAsk(db, job),
       explicitAll: asksForAll(input.prompt),
       parallel: parallel > 1,
@@ -1010,7 +1058,7 @@ async function prepareEdit(db: DB, job: JobRow, input: EditInput, fileIds?: Map<
     project.type,
     mode,
   );
-  return { edit: { snapshot, messages, mode, ...(parallel > 1 ? { parallel } : {}) } };
+  return { edit: { snapshot, messages: withLinksNote(db, messages, ft, input.linkIds), mode, ...(parallel > 1 ? { parallel } : {}) } };
 }
 
 /** Runs a failed request again as a new job of `userId`; each failed job is retried at most once. */
@@ -1034,6 +1082,8 @@ export function retryJob(db: DB, failed: JobRow, userId: number): JobRow {
       pageId: req.pageId,
       elementIds: req.elementIds ?? [],
       attachmentIds: req.attachmentIds ?? [],
+      // Links made by the failed request stay; ones whose roadshow is gone since are dropped.
+      linkIds: (req.linkIds ?? []).filter((id) => getProject(db, id)),
       ...(noAsk ? { askUser: false } : {}),
     });
   }

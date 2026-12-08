@@ -3,7 +3,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DB } from '../db.js';
 import { HttpError, requireMcpCaller, requireUser, type ServiceUser } from '../auth.js';
 import { ASPECTS, assembleHtml, deletePage, duplicatePage, movePage, type DeckDoc } from '../deck.js';
-import { assetPath, assetUrl, deleteAsset, projectAssets, saveAsset, slideAssets, type AssetRole, type AssetRow } from '../assets.js';
+import { assetPath, assetUrl, deleteAsset, projectAssets, saveAsset, slideAssets, uploadId, type AssetRole, type AssetRow } from '../assets.js';
+import { addLinks, LinkError, MAX_LINKS, parseLinkIds, projectLinks, removeLink, type LinkedProject } from '../links.js';
 import {
   applyManual,
   cleanTypedText,
@@ -123,12 +124,44 @@ const publicAsset = (db: DB, a: AssetRow) => {
     size: a.size,
     kind: a.kind,
     role: a.role,
+    origin: a.origin,
+    uploadNo: a.upload_no ?? null,
+    fileId: uploadId(a) ?? null,
     url: assetUrl(a.id),
     hasText: !!a.extracted_text,
     slideCount: slides.length,
     slideUrls: slides.map((s) => assetUrl(s.id)),
     createdAt: a.created_at,
   };
+};
+
+function publicLink(l: LinkedProject, names: Map<number, string>) {
+  const doc = projectDoc(l.project);
+  return {
+    id: l.project.id,
+    no: l.no,
+    ref: l.rid,
+    type: l.project.type,
+    name: l.project.name,
+    status: l.project.status,
+    versionNo: l.project.version_no,
+    pageCount: doc?.pages.length ?? 0,
+    width: doc?.width ?? 1920,
+    height: doc?.height ?? 1080,
+    firstPageId: doc?.pages[0]?.id ?? null,
+    archived: !!l.project.archived_at,
+    linkedBy: l.linkedBy ? names.get(l.linkedBy) ?? null : null,
+    linkedAt: l.linkedAt,
+  };
+}
+
+const linkErrors = <T>(fn: () => T): T => {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof LinkError) throw new HttpError(400, e.message);
+    throw e;
+  }
 };
 
 const parseRole = (v: unknown): AssetRole => (v === 'reference' ? 'reference' : 'embed');
@@ -205,7 +238,28 @@ export function projectRoutes(app: FastifyInstance, db: DB) {
       project: publicProject(p, names, true),
       template: template ? { id: template.id, name: template.name } : null,
       assets: projectAssets(db, p.id).map((a) => publicAsset(db, a)),
+      links: projectLinks(db, p.id).map((l) => publicLink(l, names)),
     };
+  });
+
+  /** Link roadshows the deck's AI requests may read (read-only). Body: { projectIds: string[] }. */
+  app.post('/api/projects/:id/links', async (req) => {
+    const user = requireUser(req);
+    const p = mustProject(db, (req.params as any).id);
+    const ids = linkErrors(() => parseLinkIds((req.body as any)?.projectIds));
+    if (!ids.length) throw new HttpError(400, '请选择要关联的路演');
+    const links = linkErrors(() => addLinks(db, p.id, user.id, ids));
+    const names = userNames(db);
+    return { links: links.map((l) => publicLink(l, names)) };
+  });
+
+  app.delete('/api/projects/:id/links/:linkedId', async (req) => {
+    requireUser(req);
+    const { id, linkedId } = req.params as any;
+    const p = mustProject(db, id);
+    if (!removeLink(db, p.id, linkedId)) throw new HttpError(404, '没有关联这个路演');
+    const names = userNames(db);
+    return { links: projectLinks(db, p.id).map((l) => publicLink(l, names)) };
   });
 
   app.patch('/api/projects/:id', async (req) => {
@@ -246,13 +300,26 @@ export function projectRoutes(app: FastifyInstance, db: DB) {
     const p = mustProject(db, (req.params as any).id);
     const saved: AssetRow[] = [];
     let role: AssetRole = 'embed';
+    // Per-file roles (fileRoles, a JSON array sent before the files) keep files of both roles in one
+    // request, so their upload numbers follow the order the user picked them in.
+    let roles: unknown[] = [];
+    let index = 0;
     for await (const part of req.parts()) {
       if (part.type !== 'file') {
         if (part.fieldname === 'role') role = parseRole(part.value);
+        if (part.fieldname === 'fileRoles') {
+          try {
+            const v = JSON.parse(String(part.value ?? '[]'));
+            if (Array.isArray(v)) roles = v;
+          } catch {
+            /* default roles */
+          }
+        }
         continue;
       }
       const buf = await part.toBuffer();
-      if (buf.length) saved.push(await saveAsset(db, p.id, user.id, part.filename, part.mimetype, buf, role));
+      const r = roles[index++];
+      if (buf.length) saved.push(await saveAsset(db, p.id, user.id, part.filename, part.mimetype, buf, r === undefined ? role : parseRole(r)));
     }
     return { assets: saved.map((a) => publicAsset(db, a)) };
   });
@@ -278,6 +345,7 @@ export function projectRoutes(app: FastifyInstance, db: DB) {
         pageId: body.pageId,
         elementIds: Array.isArray(body.elementIds) ? body.elementIds.map(String).slice(0, 30) : [],
         attachmentIds: Array.isArray(body.attachmentIds) ? body.attachmentIds.map(String).slice(0, 12) : [],
+        linkIds: Array.isArray(body.linkIds) ? body.linkIds.map(String).slice(0, MAX_LINKS) : [],
       });
       return { job: publicJob(job) };
     } catch (e) {

@@ -4,6 +4,7 @@ import { ASPECTS } from './deck.js';
 import { saveAsset, type AssetRole } from './assets.js';
 import { folderArg } from './folders.js';
 import { createProject, getProject, projectDoc, startGeneration, type GenerationOptions, type JobRow, type ProjectRow } from './projects.js';
+import { addLinks, checkLinkTargets, LinkError, parseLinkIds } from './links.js';
 
 export const MAX_UPLOAD_FILES = 12;
 
@@ -16,7 +17,8 @@ export interface UploadFile {
 
 /**
  * Validates the create form (web multipart or MCP arguments), stores the files and starts generation.
- * Field names and rules are the ones of the web 新建 dialog.
+ * Field names and rules are the ones of the web 新建 dialog; linkedProjectIds (a JSON array) links the
+ * new deck to other roadshows it may read from, subject to `allowLink` when the caller has narrower access.
  */
 export async function createFromForm(
   db: DB,
@@ -24,6 +26,7 @@ export async function createFromForm(
   fields: Record<string, string | undefined>,
   files: UploadFile[],
   opts: GenerationOptions = {},
+  allowLink?: (p: ProjectRow) => string | undefined,
 ): Promise<{ project: ProjectRow; job: JobRow }> {
   if (files.length > MAX_UPLOAD_FILES) throw new HttpError(400, `最多上传 ${MAX_UPLOAD_FILES} 个文件`);
   const type = fields.type === 'deck' ? 'deck' : fields.type === 'template' ? 'template' : null;
@@ -74,6 +77,15 @@ export async function createFromForm(
       notes: fields.notes ?? '',
     };
   }
+  let linkIds: string[];
+  try {
+    linkIds = parseLinkIds(fields.linkedProjectIds);
+    if (linkIds.length && type !== 'deck') throw new LinkError('只有路演材料可以关联其他路演');
+    checkLinkTargets(db, null, linkIds, allowLink);
+  } catch (e) {
+    if (e instanceof LinkError) throw new HttpError(400, e.message);
+    throw e;
+  }
   const project = createProject(db, userId, {
     type,
     name,
@@ -85,6 +97,7 @@ export async function createFromForm(
     brief: brief as any,
   });
   const defaultRole: AssetRole = type === 'template' ? 'reference' : 'embed';
+  if (linkIds.length) addLinks(db, project.id, userId, linkIds, allowLink);
   for (const f of files) await saveAsset(db, project.id, userId, f.filename, f.mime, f.buf, f.role ?? defaultRole);
   const job = startGeneration(db, project.id, userId, opts);
   return { project: getProject(db, project.id)!, job };
